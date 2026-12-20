@@ -14,38 +14,37 @@ its own order for the current session.
 
 ## Run locally
 
-Requires Node.js 20.9+ and npm.
+Requires Node.js 20.19+, 22.13+, or 24+ and npm.
 
 ```sh
 npm ci
 cp .env.example .env.local
-# Set BLOB_READ_WRITE_TOKEN in .env.local (see below).
 npm run dev
 ```
 
-Open http://localhost:3000. Without a storage token the UI still loads, but API
-requests return a helpful 503 error; no data is silently stored in memory or lost
-on restart.
+Open http://localhost:3000. The example environment file uses local SQLite at
+`local.db` in the project directory; no Turso account or auth token is needed.
+The database file is git-ignored. To use hosted Turso for local development,
+replace `TURSO_DATABASE_URL` with the database URL and set `TURSO_AUTH_TOKEN` in
+`.env.local`. Keep the token server-side and never commit it. Without a database
+URL, the UI still loads, but API requests return a helpful 503 error rather than
+silently storing data in memory.
 
-### Vercel Blob and deployment
+### Turso and deployment
 
 1. Import this repository into Vercel as a Next.js project.
-2. Create a **private** Vercel Blob store under Storage and connect it to the
-   project. Set its `BLOB_READ_WRITE_TOKEN` for the desired environments.
-3. For local development, copy that token into `.env.local`. Never prefix it with
-   `NEXT_PUBLIC_` or commit it. Use a separate store for development/preview if
-   those environments should not share production tickets.
-4. Deploy. Vercel runs `npm run build`; no persistent local filesystem is needed.
+2. Create a Turso database and set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`
+   in the Vercel project's environment variables. Use a separate database for
+   preview/development if those environments should not share production tickets.
+3. Deploy. Vercel runs `npm run build`; use a hosted Turso database for deployment
+   rather than a local SQLite file, since the deployment filesystem is not durable.
 
-The server stores the board in `scrum-board/board.json`. Reads bypass Blob's CDN
-cache. Conditional ETag writes retry concurrent changes, including first-board
-creation, so simultaneous creates get distinct incremental IDs. The board is read
-uncompressed so Blob returns a strong ETag; compressed reads return weak ETags
-that never satisfy conditional writes. IDs start at 1
-and are never reused after deletion. Stale ticket edits return 409 rather than
-overwriting someone else's work. This small-board design rewrites one JSON
-document per change (maximum 5,000 active tickets); it is not intended as a
-high-throughput issue tracker. Polling and writes incur Blob usage charges.
+The server stores tickets in a Turso/libSQL `tickets` table and the next ticket ID
+in a `meta` table. Tables are initialized automatically. Write transactions
+serialize concurrent changes; IDs start at 1 and are never reused after deletion.
+Stale ticket edits return 409 rather than overwriting someone else's work. The
+board supports up to 5,000 active tickets and is not intended as a high-throughput
+issue tracker.
 
 ## API
 
@@ -87,10 +86,10 @@ API routes) or add authentication and durable rate limiting before exposing
 sensitive work or a publicly advertised deployment. Origin checks prevent
 cross-site browser writes, not direct API clients or abuse.
 
-Blob credentials stay on the server; the Blob itself is private. User content is
-rendered as text, not HTML. Inputs are validated server-side and storage failures
-do not disclose credentials. Dialogs use native modal focus trapping and Escape
-handling; forms have labels and keyboard-accessible controls.
+Turso credentials stay on the server. User content is rendered as text, not HTML.
+Inputs are validated server-side and storage failures do not disclose credentials.
+Dialogs use native modal focus trapping and Escape handling; forms have labels and
+keyboard-accessible controls.
 
 ## Checks
 
@@ -106,5 +105,5 @@ it appears in the other within 30 seconds, edit its status, reload to verify
 persistence, then delete it. Edit the same ticket in both windows to verify the
 second stale save receives a conflict.
 
-The Zod override in `package.json` patches an advisory in a transitive Vercel SDK
-dependency; retain it until that dependency updates its pinned version.
+The Zod override in `package.json` patches an advisory in a transitive dependency;
+retain it until that dependency updates its pinned version.

@@ -1,4 +1,4 @@
-import { BlobError, BlobPreconditionFailedError, get, put } from "@vercel/blob";
+import { createClient, type Client } from "@libsql/client";
 import type { Ticket } from "./tickets";
 
 interface Board {
@@ -12,57 +12,100 @@ export class ApiError extends Error {
   }
 }
 
-const pathname = "scrum-board/board.json";
+let client: Client | undefined;
+let ready: Promise<void> | undefined;
 
-async function readBoard(): Promise<{ board: Board; etag?: string }> {
-  if (!process.env.BLOB_READ_WRITE_TOKEN) {
-    throw new ApiError(503, "Storage is not configured. Connect a private Vercel Blob store.");
+function db() {
+  if (!process.env.TURSO_DATABASE_URL) {
+    throw new ApiError(503, "Storage is not configured. Set TURSO_DATABASE_URL (and TURSO_AUTH_TOKEN).");
   }
-  // Compressed responses carry a weak ETag (W/"…"), which never satisfies a
-  // conditional write and would leave the board permanently unwritable.
-  const result = await get(pathname, {
-    access: "private", useCache: false, headers: { "accept-encoding": "identity" },
+  client ??= createClient({
+    url: process.env.TURSO_DATABASE_URL,
+    authToken: process.env.TURSO_AUTH_TOKEN,
   });
-  if (!result) return { board: { nextId: 1, tickets: [] } };
-  if (result.statusCode !== 200) throw new Error("Unexpected storage response");
-  const etag = result.blob.etag.replace(/^W\//, "");
-  if (!etag) throw new Error("Storage response is missing an ETag");
-  const board: Board = await new Response(result.stream).json();
-  if (!Number.isSafeInteger(board.nextId) || board.nextId < 1 || !Array.isArray(board.tickets)) {
-    throw new Error("Invalid board data");
-  }
-  return { board, etag };
+  return client;
 }
 
-function isWriteConflict(error: unknown) {
-  return error instanceof BlobPreconditionFailedError ||
-    (error instanceof BlobError && /conflicting operation|already exists/i.test(error.message));
+function init(c: Client) {
+  ready ??= c.batch([
+    `CREATE TABLE IF NOT EXISTS tickets (
+      id INTEGER PRIMARY KEY,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
+    `INSERT OR IGNORE INTO meta (key, value) VALUES ('nextId', 1)`,
+  ], "write").then(() => undefined, (error) => {
+    ready = undefined;
+    throw error;
+  });
+  return ready;
+}
+
+type Executor = Pick<Client, "execute">;
+
+async function readBoard(c: Executor): Promise<Board> {
+  const [tickets, meta] = await Promise.all([
+    c.execute("SELECT id, title, description, status, created_at, updated_at FROM tickets ORDER BY id"),
+    c.execute("SELECT value FROM meta WHERE key = 'nextId'"),
+  ]);
+  return {
+    nextId: Number(meta.rows[0]?.value ?? 1),
+    tickets: tickets.rows.map((row) => ({
+      id: Number(row.id),
+      title: String(row.title),
+      description: String(row.description),
+      status: String(row.status) as Ticket["status"],
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    })),
+  };
 }
 
 export async function listTickets() {
-  return (await readBoard()).board.tickets;
+  const c = db();
+  await init(c);
+  return (await readBoard(c)).tickets;
 }
 
 export async function mutateBoard<T>(mutate: (board: Board) => T): Promise<T> {
-  for (let attempt = 0; attempt < 8; attempt++) {
-    if (attempt) await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** Math.min(attempt, 5) * Math.random()));
-    const { board, etag } = await readBoard();
+  const c = db();
+  await init(c);
+  // A write transaction serializes concurrent mutations.
+  const tx = await c.transaction("write");
+  try {
+    const board = await readBoard(tx);
+    const before = new Map(board.tickets.map((t) => [t.id, JSON.stringify(t)]));
+    const nextIdBefore = board.nextId;
     const result = mutate(board);
-    try {
-      await put(pathname, JSON.stringify(board), {
-        access: "private",
-        contentType: "application/json",
-        addRandomSuffix: false,
-        allowOverwrite: Boolean(etag),
-        ...(etag ? { ifMatch: etag } : {}),
+
+    const kept = new Set<number>();
+    for (const t of board.tickets) {
+      kept.add(t.id);
+      if (before.get(t.id) === JSON.stringify(t)) continue;
+      await tx.execute({
+        sql: `INSERT INTO tickets (id, title, description, status, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET title = excluded.title, description = excluded.description,
+                status = excluded.status, updated_at = excluded.updated_at`,
+        args: [t.id, t.title, t.description, t.status, t.createdAt, t.updatedAt],
       });
-      return result;
-    } catch (error) {
-      // Covers ETag mismatches, simultaneous writes, and another request
-      // initializing the previously empty store.
-      if (isWriteConflict(error)) continue;
-      throw error;
     }
+    for (const id of before.keys()) {
+      if (!kept.has(id)) await tx.execute({ sql: "DELETE FROM tickets WHERE id = ?", args: [id] });
+    }
+    if (board.nextId !== nextIdBefore) {
+      await tx.execute({ sql: "UPDATE meta SET value = ? WHERE key = 'nextId'", args: [board.nextId] });
+    }
+    await tx.commit();
+    return result;
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    throw error;
+  } finally {
+    tx.close();
   }
-  throw new ApiError(409, "The board is busy. Please try again.");
 }
