@@ -14,6 +14,7 @@ export class ApiError extends Error {
 
 let client: Client | undefined;
 let ready: Promise<void> | undefined;
+let writeTail: Promise<void> = Promise.resolve();
 
 function db() {
   if (!process.env.TURSO_DATABASE_URL) {
@@ -47,6 +48,20 @@ function init(c: Client) {
 
 type Executor = Pick<Client, "execute">;
 
+async function serializeWrites<T>(write: () => Promise<T>): Promise<T> {
+  const previous = writeTail;
+  let release!: () => void;
+  writeTail = new Promise((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await write();
+  } finally {
+    release();
+  }
+}
+
 async function readBoard(c: Executor): Promise<Board> {
   const [tickets, meta] = await Promise.all([
     c.execute("SELECT id, title, description, status, created_at, updated_at FROM tickets ORDER BY id"),
@@ -74,38 +89,40 @@ export async function listTickets() {
 export async function mutateBoard<T>(mutate: (board: Board) => T): Promise<T> {
   const c = db();
   await init(c);
-  // A write transaction serializes concurrent mutations.
-  const tx = await c.transaction("write");
-  try {
-    const board = await readBoard(tx);
-    const before = new Map(board.tickets.map((t) => [t.id, JSON.stringify(t)]));
-    const nextIdBefore = board.nextId;
-    const result = mutate(board);
+  // A single client cannot hold overlapping local SQLite write transactions.
+  return serializeWrites(async () => {
+    const tx = await c.transaction("write");
+    try {
+      const board = await readBoard(tx);
+      const before = new Map(board.tickets.map((t) => [t.id, JSON.stringify(t)]));
+      const nextIdBefore = board.nextId;
+      const result = mutate(board);
 
-    const kept = new Set<number>();
-    for (const t of board.tickets) {
-      kept.add(t.id);
-      if (before.get(t.id) === JSON.stringify(t)) continue;
-      await tx.execute({
-        sql: `INSERT INTO tickets (id, title, description, status, created_at, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO UPDATE SET title = excluded.title, description = excluded.description,
-                status = excluded.status, updated_at = excluded.updated_at`,
-        args: [t.id, t.title, t.description, t.status, t.createdAt, t.updatedAt],
-      });
+      const kept = new Set<number>();
+      for (const t of board.tickets) {
+        kept.add(t.id);
+        if (before.get(t.id) === JSON.stringify(t)) continue;
+        await tx.execute({
+          sql: `INSERT INTO tickets (id, title, description, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET title = excluded.title, description = excluded.description,
+                  status = excluded.status, updated_at = excluded.updated_at`,
+          args: [t.id, t.title, t.description, t.status, t.createdAt, t.updatedAt],
+        });
+      }
+      for (const id of before.keys()) {
+        if (!kept.has(id)) await tx.execute({ sql: "DELETE FROM tickets WHERE id = ?", args: [id] });
+      }
+      if (board.nextId !== nextIdBefore) {
+        await tx.execute({ sql: "UPDATE meta SET value = ? WHERE key = 'nextId'", args: [board.nextId] });
+      }
+      await tx.commit();
+      return result;
+    } catch (error) {
+      await tx.rollback().catch(() => undefined);
+      throw error;
+    } finally {
+      tx.close();
     }
-    for (const id of before.keys()) {
-      if (!kept.has(id)) await tx.execute({ sql: "DELETE FROM tickets WHERE id = ?", args: [id] });
-    }
-    if (board.nextId !== nextIdBefore) {
-      await tx.execute({ sql: "UPDATE meta SET value = ? WHERE key = 'nextId'", args: [board.nextId] });
-    }
-    await tx.commit();
-    return result;
-  } catch (error) {
-    await tx.rollback().catch(() => undefined);
-    throw error;
-  } finally {
-    tx.close();
-  }
+  });
 }

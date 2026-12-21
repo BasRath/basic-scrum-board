@@ -6,7 +6,11 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "node --import tsx --test tests/unit/api.test.ts",
+    "test:integration": "node --import tsx --test tests/integration/tickets-api.test.ts",
+    "test:e2e": "node scripts/reset-e2e-db.mjs && bddgen && playwright test"
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",
@@ -15,11 +19,14 @@
     "react-dom": "19.3.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "16.5.3",
+    "playwright-bdd": "10.0.0",
+    "tsx": "4.23.16",
     "typescript": "^5"
   },
   "overrides": {

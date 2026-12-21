@@ -91,19 +91,26 @@ Inputs are validated server-side and storage failures do not disclose credential
 Dialogs use native modal focus trapping and Escape handling; forms have labels and
 keyboard-accessible controls.
 
-## Checks
+## Checks and tests
 
 ```sh
 npm run lint
+npm test
+npx playwright install chromium # one-time browser setup
+npm run test:e2e
 npm run build
 npm start
 ```
 
-There was no existing automated test suite in the repository. For a smoke test
-with a connected store, open two browser windows, create a ticket in one, verify
-it appears in the other within 30 seconds, edit its status, reload to verify
-persistence, then delete it. Edit the same ticket in both windows to verify the
-second stale save receives a conflict.
+`npm test` runs unit tests for input validation and ticket IDs, plus integration
+tests for the API routes against an isolated local SQLite database. `npm run
+test:e2e` runs browser scenarios from the Gherkin feature files using
+Playwright-BDD. It starts a local app with a dedicated database under
+`.test-data/`; it does not use the database settings in `.env.local`.
+
+The Gherkin scenarios live in `tests/e2e/features/`, with their browser steps in
+`tests/e2e/steps/`. Generated tests, browser reports, and test databases are
+git-ignored.
 
 The Zod override in `package.json` patches an advisory in a transitive dependency;
 retain it until that dependency updates its pinned version.
